@@ -5,7 +5,7 @@
 #
 # Розрахований на Perl 5.28 (Debian 10) і використовує лише core-модулі.
 #
-# Copyright (C) 2026  dnstop-analyzer authors
+# Copyright (C) 2026  Oleksandr Russkikh (aka Olden Gremlin)
 # Ліцензія: GNU GPL v3 або новіша (див. LICENSE).
 
 use strict;
