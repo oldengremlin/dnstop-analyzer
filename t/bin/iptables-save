@@ -1,0 +1,7 @@
+#!/bin/sh
+# Заглушка iptables-save для тестів.
+touch "$FAKE_IPT"
+echo '*filter'
+echo ':INPUT ACCEPT [123:4567]'
+sed -E 's,^(\S+ -s [0-9.]+),-A \1/32,' "$FAKE_IPT"
+echo 'COMMIT'

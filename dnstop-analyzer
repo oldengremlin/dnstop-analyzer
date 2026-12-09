@@ -1,0 +1,770 @@
+#!/usr/bin/perl
+#
+# dnstop-analyzer — аналіз DNS-трафіку (tcpdump + dnstop) та автоматичне
+# блокування через iptables джерел, що займають надто велику частку запитів.
+#
+# Розрахований на Perl 5.28 (Debian 10) і використовує лише core-модулі.
+#
+# Copyright (C) 2026  dnstop-analyzer authors
+# Ліцензія: GNU GPL v3 або новіша (див. LICENSE).
+
+use strict;
+use warnings;
+
+use Getopt::Long qw(:config no_ignore_case bundling);
+use Fcntl qw(O_RDWR O_CREAT :flock);
+use SDBM_File;
+use Sys::Syslog ();
+use POSIX qw(strftime WNOHANG setsid);
+use File::Basename qw(basename);
+use File::Path qw(make_path);
+use File::Spec;
+use Cwd qw(abs_path);
+
+our $VERSION = '0.1.0';
+my $PROG = 'dnstop-analyzer';
+
+# ---------------------------------------------------------------------------
+# Значення за замовчуванням. Будь-яке з них можна перевизначити у файлі
+# конфігурації (див. dnstop-analyzer.conf.pl).
+# ---------------------------------------------------------------------------
+my %DEFAULTS = (
+    # Захоплення трафіку
+    interface       => 'eth0',
+    capture_filter  => 'udp port 53',
+    rotate_seconds  => 60,      # tcpdump -G: тривалість одного зрізу
+    rotate_files    => 1440,    # tcpdump -W: скільки зрізів до самозавершення
+    dump_dir        => '/tmp/dns-pcap',
+    keep_days       => 3,       # скільки днів зберігати оброблені pcap (done/)
+
+    # Аналіз
+    dnstop_args     => [qw(-4 -Q -R -l9)],
+
+    # Робочі файли. Відносні шляхи рахуються від work_dir.
+    work_dir        => '.',
+    report_dir      => 'dnstop-analyzer-results',
+    state_dir       => 'dnstop_state',
+    log_file        => 'dnstop_actions.log',
+    save_file       => 'reject.filter',
+    lock_file       => '/run/lock/dnstop-analyzer.lock',
+
+    # Головний цикл
+    sleep           => 30,
+
+    # iptables
+    chain           => 'INPUT',
+    reject_with     => 'icmp-host-prohibited',
+    manage_foreign  => 1,       # чи знімати REJECT-правила, додані не нами
+
+    # Системне
+    use_sudo        => 1,       # префікс "sudo -n" для привілейованих команд, якщо не root
+    syslog_facility => 'daemon',
+
+    # Динамічні параметри (можна змінювати на льоту через --set)
+    threshold       => 7,       # % запитів, починаючи з якого джерело "галасливе"
+    streak          => 3,       # скільки зрізів підряд для BLOCK/UNBLOCK
+    cooldown        => 600,     # секунд тиші, після яких блокування знімається
+
+    # Адреси, які ніколи не блокуються (доповнюються через --ignore-add)
+    ignore          => [],
+);
+
+# Параметри, що зберігаються в SDBM (settings) і мають пріоритет над файлом.
+my %DYNAMIC = (
+    threshold => {
+        check => sub { $_[0] =~ /^\d+(?:\.\d+)?$/ && $_[0] > 0 && $_[0] <= 100 },
+        descr => 'поріг частки запитів у відсотках (0 < x <= 100)',
+    },
+    streak => {
+        check => sub { $_[0] =~ /^\d+$/ && $_[0] >= 1 },
+        descr => 'кількість зрізів підряд для блокування/розблокування (ціле >= 1)',
+    },
+    cooldown => {
+        check => sub { $_[0] =~ /^\d+$/ },
+        descr => 'секунд тиші до зняття блокування (ціле >= 0)',
+    },
+);
+
+# Таблиці стану в state_dir.
+my @STATE_DBS = qw(settings over under lastseen blocked);
+
+my $IPV4 = qr/(?:\d{1,3}\.){3}\d{1,3}/;
+
+# ---------------------------------------------------------------------------
+# Розбір командного рядка
+# ---------------------------------------------------------------------------
+my %opt = (set => [], reset => [], 'ignore-add' => [], 'ignore-del' => []);
+GetOptions(\%opt,
+    'run',
+    'once',
+    'analyze=s',
+    'dry-run|n',
+    'show',
+    'status',
+    'set=s@',
+    'reset=s@',
+    'ignore-add=s@',
+    'ignore-del=s@',
+    'comment=s',
+    'config|c=s',
+    'verbose|v',
+    'help|h',
+    'version|V',
+) or usage(2);
+
+if ($opt{version}) { print "$PROG $VERSION\n"; exit 0 }
+usage(0) if $opt{help};
+
+my ($CFG, $CFG_FILE) = load_config($opt{config});
+Sys::Syslog::openlog($PROG, 'pid', $CFG->{syslog_facility});
+
+my $did = 0;
+if (@{ $opt{set} } || @{ $opt{reset} }) { cmd_set(); $did++ }
+if (@{ $opt{'ignore-add'} } || @{ $opt{'ignore-del'} }) { cmd_ignore(); $did++ }
+if ($opt{show})    { cmd_show();   $did++ }
+if ($opt{status})  { cmd_status(); $did++ }
+if ($opt{analyze}) { cmd_analyze($opt{analyze}); $did++ }
+if ($opt{once})    { cmd_once();   $did++ }
+if ($opt{run})     { cmd_run();    $did++ }
+usage(2) unless $did;
+exit 0;
+
+# ===========================================================================
+# Команди
+# ===========================================================================
+
+sub usage {
+    my ($rc) = @_;
+    my $fh = $rc ? \*STDERR : \*STDOUT;
+    print $fh <<"EOT";
+$PROG $VERSION — аналіз DNS-трафіку та автоматичне блокування "галасливих" джерел.
+
+Використання:
+  $PROG [-c ФАЙЛ] --run                 запустити головний цикл (tcpdump + аналіз)
+  $PROG [-c ФАЙЛ] --once [-n]           обробити вже накопичені pcap-файли і вийти
+  $PROG [-c ФАЙЛ] --analyze ЗВІТ [-n]   проаналізувати готовий текстовий звіт dnstop
+  $PROG [-c ФАЙЛ] --show                показати ефективні налаштування
+  $PROG [-c ФАЙЛ] --status              показати заблоковані адреси та кандидатів
+  $PROG [-c ФАЙЛ] --set КЛЮЧ=ЗНАЧЕННЯ   змінити динамічний параметр
+  $PROG [-c ФАЙЛ] --reset КЛЮЧ          повернути параметр до значення з файлу
+  $PROG [-c ФАЙЛ] --ignore-add IP [--comment ТЕКСТ]
+                                         додати адресу до списку ігнорування
+  $PROG [-c ФАЙЛ] --ignore-del IP       вилучити адресу зі списку ігнорування
+
+Опції:
+  -c, --config ФАЙЛ   файл конфігурації (Perl). Якщо не задано, шукаються:
+                      \$DNSTOP_ANALYZER_CONF, /etc/dnstop-analyzer.conf.pl,
+                      ./dnstop-analyzer.conf.pl
+  -n, --dry-run       нічого не змінювати (ні iptables, ні стан), лише показати,
+                      що було б зроблено
+  -v, --verbose       дублювати повідомлення журналу на stderr
+  -h, --help          ця довідка
+  -V, --version       версія
+
+Динамічні параметри (--set/--reset):
+EOT
+    printf $fh "  %-10s %s\n", $_, $DYNAMIC{$_}{descr} for sort keys %DYNAMIC;
+    print $fh <<"EOT";
+
+Опції --set, --reset, --ignore-add, --ignore-del можна повторювати.
+Зміни підхоплюються працюючим демоном на наступному зрізі, без перезапуску.
+
+Приклади:
+  $PROG --set threshold=10
+  $PROG --set threshold=5 --set streak=2
+  $PROG --ignore-add 192.0.2.53 --comment "резолвер філії"
+EOT
+    exit $rc;
+}
+
+sub cmd_set {
+    my $user = whoami();
+    with_state(1, sub {
+        my ($db) = @_;
+        my $s = $db->{settings};
+        for my $kv (@{ $opt{set} }) {
+            my ($k, $v) = $kv =~ /^\s*(\w+)\s*=\s*(.*?)\s*$/
+                or die "$PROG: очікується КЛЮЧ=ЗНАЧЕННЯ, отримано '$kv'\n";
+            my $d = $DYNAMIC{$k}
+                or die "$PROG: невідомий динамічний параметр '$k' (допустимі: "
+                       . join(', ', sort keys %DYNAMIC) . ")\n";
+            $d->{check}->($v)
+                or die "$PROG: недопустиме значення '$v' для '$k': $d->{descr}\n";
+            my $old = defined $s->{$k} ? $s->{$k} : $CFG->{$k};
+            $s->{$k} = $v;
+            print "$k: $old -> $v\n";
+            log_event('notice', "CONFIG $k changed from $old to $v by $user");
+        }
+        for my $k (@{ $opt{reset} }) {
+            $DYNAMIC{$k} or die "$PROG: невідомий динамічний параметр '$k'\n";
+            if (defined(my $old = $s->{$k})) {
+                delete $s->{$k};
+                print "$k: $old -> $CFG->{$k} (з файлу конфігурації)\n";
+                log_event('notice', "CONFIG $k reset from $old to config value $CFG->{$k} by $user");
+            } else {
+                print "$k: вже береться з файлу конфігурації ($CFG->{$k})\n";
+            }
+        }
+    });
+}
+
+sub cmd_ignore {
+    my $user = whoami();
+    my %static = map { $_ => 1 } @{ $CFG->{ignore} };
+    with_state(1, sub {
+        my ($db) = @_;
+        my $s = $db->{settings};
+        for my $ip (@{ $opt{'ignore-add'} }) {
+            valid_ip($ip) or die "$PROG: '$ip' не схоже на IPv4-адресу\n";
+            if ($static{$ip}) {
+                print "$ip: вже є у файлі конфігурації\n";
+                next;
+            }
+            my $c = defined $opt{comment} ? $opt{comment} : '';
+            $c =~ s/[|\r\n]/ /g;
+            $s->{"ignore:$ip"} = join '|', time(), $user, $c;
+            print "$ip: додано до списку ігнорування\n";
+            log_event('notice', "IGNORE add $ip by $user" . ($c ne '' ? " ($c)" : ''));
+        }
+        for my $ip (@{ $opt{'ignore-del'} }) {
+            if (exists $s->{"ignore:$ip"}) {
+                delete $s->{"ignore:$ip"};
+                print "$ip: вилучено зі списку ігнорування\n";
+                log_event('notice', "IGNORE del $ip by $user");
+            } elsif ($static{$ip}) {
+                warn "$PROG: $ip задано у файлі конфігурації ($CFG_FILE) — вилучіть його там\n";
+            } else {
+                warn "$PROG: $ip відсутня у списку ігнорування\n";
+            }
+        }
+    });
+}
+
+sub cmd_show {
+    my ($eff, $src, $ign) = with_state(0, sub { effective($_[0]{settings}) });
+    print "Файл конфігурації: ", ($CFG_FILE || '(не знайдено, лише вбудовані значення)'), "\n";
+    print "Каталог стану:     $CFG->{state_dir}\n\n";
+    print "Динамічні параметри:\n";
+    printf "  %-10s = %-8s (%s)\n", $_, $eff->{$_},
+        $src->{$_} eq 'db' ? "змінено через --set, у файлі: $CFG->{$_}" : 'з файлу'
+        for sort keys %DYNAMIC;
+    print "\nІгноровані адреси:\n";
+    print "  (немає)\n" unless %$ign;
+    for my $ip (sort { ip_cmp($a, $b) } keys %$ign) {
+        my $i = $ign->{$ip};
+        if ($i->{src} eq 'config') {
+            printf "  %-15s з файлу\n", $ip;
+        } else {
+            printf "  %-15s додав %s %s%s\n", $ip, $i->{user}, fmt_time($i->{time}),
+                $i->{comment} ne '' ? " — $i->{comment}" : '';
+        }
+    }
+    print "\nСтатичні параметри:\n";
+    for my $k (sort keys %DEFAULTS) {
+        next if $DYNAMIC{$k} || $k eq 'ignore';
+        my $v = $CFG->{$k};
+        printf "  %-15s = %s\n", $k, ref $v ? join(' ', @$v) : $v;
+    }
+}
+
+sub cmd_status {
+    my $now = time();
+    with_state(0, sub {
+        my ($db) = @_;
+        my ($eff) = effective($db->{settings});
+        print "Заблоковані адреси (за даними $PROG):\n";
+        my @b = sort { ip_cmp($a, $b) } keys %{ $db->{blocked} };
+        print "  (немає)\n" unless @b;
+        for my $ip (@b) {
+            my ($t, $origin, $reason) = split /\|/, $db->{blocked}{$ip}, 3;
+            my $ls = $db->{lastseen}{$ip};
+            printf "  %-15s з %s [%s] %s\n", $ip, fmt_time($t),
+                $origin eq 'auto' ? 'авто' : 'чуже правило', $reason;
+            printf "  %-15s останній запит %d с тому (cooldown %d с)\n", '', $now - $ls, $eff->{cooldown}
+                if defined $ls;
+            my $u = $db->{under}{$ip};
+            printf "  %-15s нижче порогу зрізів поспіль: %d з %d\n", '', scalar(split /,/, $u), $eff->{streak}
+                if $u;
+        }
+        print "\nКандидати на блокування (вище порогу $eff->{threshold}%):\n";
+        my @c = sort { ip_cmp($a, $b) } keys %{ $db->{over} };
+        print "  (немає)\n" unless @c;
+        for my $ip (@c) {
+            my @p = split /,/, $db->{over}{$ip};
+            printf "  %-15s %d з %d зрізів: %s%%\n", $ip, scalar(@p), $eff->{streak}, join('%, ', @p);
+        }
+    });
+}
+
+sub cmd_analyze {
+    my ($report) = @_;
+    -r $report or die "$PROG: не можу прочитати '$report'\n";
+    prepare_dirs(0);
+    analyze_report($report);
+}
+
+sub cmd_once {
+    prepare_dirs(1);
+    my $lock = take_lock();
+    process_pending();
+    save_rules() unless $opt{'dry-run'};
+}
+
+sub cmd_run {
+    die "$PROG: --dry-run не підтримується разом з --run (використовуйте --once -n)\n"
+        if $opt{'dry-run'};
+    prepare_dirs(1);
+    my $lock = take_lock();
+
+    my $stop = 0;
+    $SIG{TERM} = $SIG{INT} = sub { $stop = 1 };
+    log_event('info', "started (version $VERSION, config " . ($CFG_FILE || 'built-in') . ")");
+
+    until ($stop) {
+        1 while waitpid(-1, WNOHANG) > 0;   # прибрати завершені дочірні процеси
+        ensure_tcpdump();
+        process_pending();
+        save_rules();
+        cleanup_dumps();
+        sleep $CFG->{sleep} unless $stop;   # сигнал перериває sleep
+    }
+    log_event('info', 'stopped');
+}
+
+# ===========================================================================
+# Конфігурація та стан
+# ===========================================================================
+
+sub load_config {
+    my ($file) = @_;
+    unless (defined $file) {
+        for my $f ($ENV{DNSTOP_ANALYZER_CONF}, '/etc/dnstop-analyzer.conf.pl',
+                   './dnstop-analyzer.conf.pl') {
+            if (defined $f && -f $f) { $file = $f; last }
+        }
+    }
+    my %cfg = %DEFAULTS;
+    $cfg{$_} = [ @{ $cfg{$_} } ] for grep { ref $cfg{$_} } keys %cfg;
+
+    if (defined $file) {
+        my $abs = abs_path($file);
+        die "$PROG: файл конфігурації '$file' не знайдено\n" unless defined $abs && -f $abs;
+        my $r = do $abs;
+        die "$PROG: помилка у файлі конфігурації '$file': $@" if $@;
+        die "$PROG: не можу прочитати '$file': $!\n" unless defined $r;
+        die "$PROG: '$file' має повертати посилання на геш {...}\n" unless ref $r eq 'HASH';
+        for my $k (sort keys %$r) {
+            unless (exists $DEFAULTS{$k}) {
+                warn "$PROG: невідомий параметр '$k' у '$file' — ігнорую\n";
+                next;
+            }
+            if (ref $DEFAULTS{$k} ne ref $r->{$k}) {
+                die "$PROG: параметр '$k' у '$file' має бути "
+                    . (ref $DEFAULTS{$k} ? 'списком [...]' : 'скаляром') . "\n";
+            }
+            $cfg{$k} = $r->{$k};
+        }
+        $file = $abs;
+    }
+
+    for my $k (sort keys %DYNAMIC) {
+        $DYNAMIC{$k}{check}->($cfg{$k})
+            or die "$PROG: недопустиме значення $k='$cfg{$k}' у конфігурації: $DYNAMIC{$k}{descr}\n";
+    }
+    for my $ip (@{ $cfg{ignore} }) {
+        valid_ip($ip) or die "$PROG: '$ip' у списку ignore не схоже на IPv4-адресу\n";
+    }
+
+    for my $k (qw(report_dir state_dir log_file save_file)) {
+        $cfg{$k} = File::Spec->rel2abs($cfg{$k}, File::Spec->rel2abs($cfg{work_dir}));
+    }
+    return (\%cfg, $file);
+}
+
+# Відкриває всі таблиці стану під блокуванням і викликає $code->(\%db).
+# $exclusive: 1 — запис (LOCK_EX), 0 — лише читання (LOCK_SH).
+sub with_state {
+    my ($exclusive, $code) = @_;
+    my $dir = $CFG->{state_dir};
+    make_path($dir) unless -d $dir;
+    open my $lfh, '>>', "$dir/.lock" or die "$PROG: не можу відкрити $dir/.lock: $!\n";
+    flock($lfh, $exclusive ? LOCK_EX : LOCK_SH) or die "$PROG: flock: $!\n";
+
+    my %db;
+    for my $name (@STATE_DBS) {
+        my %h;
+        tie(%h, 'SDBM_File', "$dir/$name", O_RDWR | O_CREAT, 0644)
+            or die "$PROG: не можу відкрити базу $dir/$name: $!\n";
+        $db{$name} = \%h;
+    }
+    my @r = eval { $code->(\%db) };
+    my $err = $@;
+    untie %{ $db{$_} } for keys %db;
+    close $lfh;
+    die $err if $err;
+    return wantarray ? @r : $r[0];
+}
+
+# Ефективні значення: settings (SDBM) мають пріоритет над файлом.
+sub effective {
+    my ($settings) = @_;
+    my (%eff, %src, %ign);
+    for my $k (keys %DYNAMIC) {
+        if (defined $settings->{$k} && $DYNAMIC{$k}{check}->($settings->{$k})) {
+            ($eff{$k}, $src{$k}) = ($settings->{$k}, 'db');
+        } else {
+            ($eff{$k}, $src{$k}) = ($CFG->{$k}, 'config');
+        }
+    }
+    $ign{$_} = { src => 'config' } for @{ $CFG->{ignore} };
+    while (my ($k, $v) = each %$settings) {
+        next unless $k =~ /^ignore:(.+)$/;
+        my ($t, $u, $c) = split /\|/, $v, 3;
+        $ign{$1} ||= { src => 'db', time => $t, user => $u, comment => defined $c ? $c : '' };
+    }
+    return (\%eff, \%src, \%ign);
+}
+
+# ===========================================================================
+# Головна логіка
+# ===========================================================================
+
+sub process_pending {
+    opendir(my $dh, $CFG->{dump_dir}) or do {
+        log_event('err', "cannot open dump dir $CFG->{dump_dir}: $!");
+        return;
+    };
+    my @files = sort grep { /\.pcap$/ } readdir $dh;
+    closedir $dh;
+    pop @files;   # останній файл ще пише tcpdump
+
+    for my $name (@files) {
+        my $f = "$CFG->{dump_dir}/$name";
+        next unless -s $f;
+        my $report = "$CFG->{report_dir}/$name.txt";
+
+        my $rc = run_to_file($report, priv('dnstop', @{ $CFG->{dnstop_args} }, $f));
+        if ($rc != 0) {
+            log_event('warning', "dnstop failed on $name (exit " . ($rc >> 8) . "), see $report");
+        }
+        analyze_report($report);
+
+        next if $opt{'dry-run'};
+        my $done = "$CFG->{dump_dir}/done";
+        run_cmd(priv('mv', $f, "$done/"));
+        run_cmd(priv('gzip', '-9', '-f', "$done/$name"));
+        run_cmd('gzip', '-9', '-f', $report);
+    }
+}
+
+# Аналіз одного звіту dnstop. Порт колишнього perl -lne з bash-версії.
+sub analyze_report {
+    my ($report) = @_;
+    my $dry = $opt{'dry-run'};
+    my ($window) = basename($report) =~ /dns-(\d+)/;
+    $window = basename($report) unless defined $window;
+
+    my @rows;
+    open my $in, '<', $report or do { log_event('err', "cannot read $report: $!"); return };
+    while (<$in>) {
+        last if /^Destinations/;
+        push @rows, [$1, $2, $3] if /^($IPV4)\s+(\d+)\s+([\d.]+)\s+([\d.]+)/;
+    }
+    close $in;
+
+    my $rejected = iptables_rejected();
+    unless ($rejected) {
+        log_event('err', "iptables-save failed, skipping decisions for window $window");
+        return;
+    }
+
+    with_state(1, sub {
+        my ($db) = @_;
+        my ($eff, undef, $ign) = effective($db->{settings});
+        my ($thr, $n, $cool) = @{$eff}{qw(threshold streak cooldown)};
+        my $now = time();
+
+        # Працюємо з копіями; у базу пишемо лише в кінці (і не пишемо при --dry-run).
+        my %over     = %{ $db->{over} };
+        my %under    = %{ $db->{under} };
+        my %lastseen = %{ $db->{lastseen} };
+        my %blocked  = %{ $db->{blocked} };
+
+        # Правила, що зникли з iptables без нашої участі (зняті вручну).
+        for my $ip (keys %blocked) {
+            next if $rejected->{$ip};
+            log_event('info', "FORGET $ip: rule no longer present in iptables (removed externally)");
+            delete $blocked{$ip};
+            delete $under{$ip};
+            delete $lastseen{$ip};
+        }
+        # Правила, яких ми не додавали (наприклад, додані вручну).
+        for my $ip (keys %$rejected) {
+            next if $blocked{$ip};
+            $blocked{$ip} = join '|', $now, 'foreign', 'found in iptables, not added by ' . $PROG;
+            log_event('info', "ADOPT $ip: existing REJECT rule found in chain $CFG->{chain}"
+                . ($CFG->{manage_foreign} ? ', will be managed' : ', will be left alone'));
+        }
+        my $managed = sub {
+            my ($ip) = @_;
+            return $CFG->{manage_foreign} || (split /\|/, $blocked{$ip})[1] eq 'auto';
+        };
+
+        my %seen;
+        for my $row (@rows) {
+            my ($ip, $count, $pct) = @$row;
+            $seen{$ip} = 1;
+            $lastseen{$ip} = $now if $rejected->{$ip};
+            next if $ign->{$ip};
+
+            if ($pct >= $thr) {
+                $over{$ip} = push_hist($over{$ip}, $pct, $n);
+                delete $under{$ip};
+            } else {
+                delete $over{$ip};
+                $under{$ip} = push_hist($under{$ip}, $pct, $n) if $rejected->{$ip};
+            }
+
+            if (!$rejected->{$ip} && hist_len($over{$ip}) >= $n) {
+                my $reason = sprintf '%s%% of queries (%d in last window) >= threshold %s%% '
+                    . 'in %d consecutive windows [%s%%], window %s',
+                    $pct, $count, $thr, $n, join('%, ', split /,/, $over{$ip}), $window;
+                if (fw_block($ip, $dry)) {
+                    $rejected->{$ip} = 1;
+                    $blocked{$ip}  = join '|', $now, 'auto', $reason;
+                    $lastseen{$ip} = $now;
+                    delete $over{$ip};
+                    log_event('notice', ($dry ? 'WOULD BLOCK' : 'BLOCK') . " $ip: $reason");
+                }
+            }
+            elsif ($rejected->{$ip} && hist_len($under{$ip}) >= $n && $managed->($ip)) {
+                my $reason = sprintf '%s%% of queries < threshold %s%% in %d consecutive windows '
+                    . '[%s%%], window %s',
+                    $pct, $thr, $n, join('%, ', split /,/, $under{$ip}), $window;
+                if (fw_unblock($ip, $dry)) {
+                    unblocked($ip, $rejected, \%blocked, \%under, \%over, \%lastseen);
+                    log_event('notice', ($dry ? 'WOULD UNBLOCK' : 'UNBLOCK') . " $ip: $reason");
+                }
+            }
+        }
+
+        # Серія "вище порогу" має бути безперервною: хто зник зі звіту — обнуляється.
+        delete $over{$_} for grep { !$seen{$_} } keys %over;
+
+        # "Мовчуни": заблоковані, але відсутні в поточному звіті.
+        for my $ip (keys %$rejected) {
+            next if $seen{$ip} || !$managed->($ip);
+            if (!defined $lastseen{$ip}) {
+                $lastseen{$ip} = $now;   # почати відлік тиші з "зараз"
+                next;
+            }
+            my $silent = $now - $lastseen{$ip};
+            next if $silent < $cool;
+            my $reason = sprintf 'no queries for %ds (cooldown %ds), window %s', $silent, $cool, $window;
+            if (fw_unblock($ip, $dry)) {
+                unblocked($ip, $rejected, \%blocked, \%under, \%over, \%lastseen);
+                log_event('notice', ($dry ? 'WOULD UNBLOCK' : 'UNBLOCK') . " $ip: $reason");
+            }
+        }
+
+        delete $lastseen{$_} for grep { !$rejected->{$_} } keys %lastseen;
+
+        unless ($dry) {
+            sync_hash($db->{over},     \%over);
+            sync_hash($db->{under},    \%under);
+            sync_hash($db->{lastseen}, \%lastseen);
+            sync_hash($db->{blocked},  \%blocked);
+        }
+    });
+}
+
+sub unblocked {
+    my ($ip, $rejected, @h) = @_;
+    delete $rejected->{$ip};
+    delete $_->{$ip} for @h;
+}
+
+# Історія відсотків зберігається як "9.1,8.4,7.2" (не більше $n останніх).
+sub push_hist {
+    my ($hist, $pct, $n) = @_;
+    my @h = defined $hist && $hist ne '' ? split(/,/, $hist) : ();
+    push @h, $pct;
+    splice @h, 0, @h - $n if @h > $n;
+    return join ',', @h;
+}
+
+sub hist_len { my ($h) = @_; return defined $h && $h ne '' ? scalar(my @a = split /,/, $h) : 0 }
+
+# SDBM_File не має CLEAR, тож синхронізуємо поелементно.
+sub sync_hash {
+    my ($tied, $plain) = @_;
+    for my $k (keys %$tied) { delete $tied->{$k} unless exists $plain->{$k} }
+    while (my ($k, $v) = each %$plain) {
+        $tied->{$k} = $v unless defined $tied->{$k} && $tied->{$k} eq $v;
+    }
+}
+
+# ===========================================================================
+# iptables
+# ===========================================================================
+
+sub iptables_rejected {
+    my %r;
+    open(my $fh, '-|', priv('iptables-save', '-t', 'filter')) or return;
+    while (<$fh>) {
+        $r{$1} = 1 if m{^-A \Q$CFG->{chain}\E -s ($IPV4)/32 -j REJECT\b};
+    }
+    close $fh or return;
+    return \%r;
+}
+
+sub rule_spec {
+    my ($ip) = @_;
+    return ($CFG->{chain}, '-s', $ip, '-j', 'REJECT', '--reject-with', $CFG->{reject_with});
+}
+
+sub fw_block {
+    my ($ip, $dry) = @_;
+    return 1 if $dry;
+    return 1 if run_cmd_quiet(priv('iptables', '-C', rule_spec($ip))) == 0;   # вже є
+    return 1 if run_cmd(priv('iptables', '-A', rule_spec($ip))) == 0;
+    log_event('err', "failed to add iptables rule for $ip");
+    return 0;
+}
+
+sub fw_unblock {
+    my ($ip, $dry) = @_;
+    return 1 if $dry;
+    return 1 if run_cmd(priv('iptables', '-D', rule_spec($ip))) == 0;
+    log_event('err', "failed to delete iptables rule for $ip");
+    return 0;
+}
+
+# Знімок правил з обнуленими лічильниками (аналог колишнього reject.filter).
+sub save_rules {
+    open(my $fh, '-|', priv('iptables-save')) or return;
+    my @lines = map { s/^(:\S+ \S+) \[\d+:\d+\]/$1 [0:0]/; $_ } <$fh>;
+    close $fh or do { log_event('warning', 'iptables-save failed, rules snapshot not updated'); return };
+    my $tmp = "$CFG->{save_file}.tmp";
+    open my $out, '>', $tmp or do { log_event('warning', "cannot write $tmp: $!"); return };
+    print $out @lines;
+    close $out;
+    rename $tmp, $CFG->{save_file};
+}
+
+# ===========================================================================
+# tcpdump та файли
+# ===========================================================================
+
+sub ensure_tcpdump {
+    return if run_cmd_quiet('pgrep', '-f', "tcpdump .*$CFG->{dump_dir}") == 0;
+    my @cmd = priv('tcpdump', '-i', $CFG->{interface},
+        '-w', "$CFG->{dump_dir}/dns-%Y%m%d%H%M%S.pcap",
+        '-G', $CFG->{rotate_seconds}, '-W', $CFG->{rotate_files},
+        $CFG->{capture_filter});
+    my $pid = fork;
+    if (!defined $pid) { log_event('err', "fork failed: $!"); return }
+    if ($pid == 0) {
+        setsid();
+        open STDIN, '<', '/dev/null';
+        open STDOUT, '>', '/dev/null';
+        exec @cmd or POSIX::_exit(127);
+    }
+    log_event('info', "tcpdump started on $CFG->{interface} (pid $pid)");
+}
+
+sub cleanup_dumps {
+    run_cmd(priv('find', "$CFG->{dump_dir}/done", '-type', 'f',
+                 '-mtime', "+$CFG->{keep_days}", '-delete'));
+}
+
+sub prepare_dirs {
+    my ($with_dumps) = @_;
+    make_path($CFG->{report_dir}, $CFG->{state_dir});
+    run_cmd(priv('mkdir', '-p', "$CFG->{dump_dir}/done")) if $with_dumps;
+}
+
+sub take_lock {
+    open my $fh, '>', $CFG->{lock_file}
+        or die "$PROG: не можу відкрити $CFG->{lock_file}: $!\n";
+    flock($fh, LOCK_EX | LOCK_NB)
+        or die "$PROG: вже працює (lock: $CFG->{lock_file})\n";
+    return $fh;   # Perl ставить close-on-exec, тож tcpdump lock не успадкує
+}
+
+# ===========================================================================
+# Допоміжне
+# ===========================================================================
+
+sub priv {
+    my @cmd = @_;
+    return ($> != 0 && $CFG->{use_sudo}) ? ('sudo', '-n', @cmd) : @cmd;
+}
+
+sub run_cmd {
+    my @cmd = @_;
+    my $rc = system @cmd;
+    log_event('warning', "command failed (exit " . ($rc == -1 ? "-1: $!" : $rc >> 8) . "): @cmd")
+        if $rc != 0;
+    return $rc;
+}
+
+sub run_cmd_quiet {
+    my @cmd = @_;
+    my $pid = fork;
+    return -1 unless defined $pid;
+    if ($pid == 0) {
+        open STDOUT, '>', '/dev/null';
+        open STDERR, '>', '/dev/null';
+        exec @cmd or POSIX::_exit(127);
+    }
+    waitpid($pid, 0);
+    return $?;
+}
+
+# Виконати команду, записавши stdout і stderr у файл.
+sub run_to_file {
+    my ($file, @cmd) = @_;
+    my $pid = fork;
+    die "$PROG: fork: $!\n" unless defined $pid;
+    if ($pid == 0) {
+        open STDOUT, '>', $file or POSIX::_exit(126);
+        open STDERR, '>&', \*STDOUT or POSIX::_exit(126);
+        exec @cmd or POSIX::_exit(127);
+    }
+    waitpid($pid, 0);
+    return $?;
+}
+
+# Повідомлення — у syslog (англійською) та в log_file; при --dry-run лише на stderr.
+sub log_event {
+    my ($level, $msg) = @_;
+    if ($opt{'dry-run'}) {          # пробний прогін: лише на екран
+        print STDERR "[dry-run] $msg\n";
+        return;
+    }
+    eval { Sys::Syslog::syslog($level, '%s', $msg); 1 };
+    if (open my $fh, '>>', $CFG->{log_file}) {
+        print $fh scalar(localtime) . " $msg\n";
+        close $fh;
+    }
+    print STDERR "$msg\n" if $opt{verbose};
+}
+
+sub whoami {
+    return $ENV{SUDO_USER} if $ENV{SUDO_USER};
+    my $n = getpwuid($<);
+    return defined $n ? $n : "uid $<";
+}
+
+sub valid_ip {
+    my ($ip) = @_;
+    return $ip =~ /^$IPV4$/ && !grep { $_ > 255 } split /\./, $ip;
+}
+
+sub ip_cmp {
+    my ($x, $y) = @_;
+    return pack('C4', split /\./, $x) cmp pack('C4', split /\./, $y);
+}
+
+sub fmt_time { my ($t) = @_; return defined $t && $t =~ /^\d+$/ ? strftime('%Y-%m-%d %H:%M:%S', localtime $t) : '?' }

@@ -1,0 +1,12 @@
+#!/bin/sh
+# Заглушка iptables для тестів: правила зберігаються у файлі $FAKE_IPT.
+op=$1; shift
+rule="$*"
+touch "$FAKE_IPT"
+case "$op" in
+  -C) grep -qxF -- "$rule" "$FAKE_IPT" ;;
+  -A) echo "$rule" >> "$FAKE_IPT" ;;
+  -D) grep -qxF -- "$rule" "$FAKE_IPT" || exit 1
+      grep -vxF -- "$rule" "$FAKE_IPT" > "$FAKE_IPT.new"; mv "$FAKE_IPT.new" "$FAKE_IPT" ;;
+  *) exit 2 ;;
+esac

@@ -1,0 +1,6 @@
+# Робочі файли, що створюються під час роботи
+dnstop-analyzer-results/
+dnstop_state/
+dnstop_actions.log
+reject.filter
+reject.filter.tmp
