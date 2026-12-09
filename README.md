@@ -235,4 +235,6 @@ prove -v t/
 
 ## Ліцензія
 
-GNU GPL v3 — див. [LICENSE](LICENSE).
+Copyright (C) 2026  Oleksandr Russkikh (aka Olden Gremlin)
+
+GNU GPL v3 або новіша — див. [LICENSE](LICENSE).
