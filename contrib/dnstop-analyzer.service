@@ -1,0 +1,23 @@
+# systemd-юніт для dnstop-analyzer.
+# Встановлення:
+#   cp contrib/dnstop-analyzer.service /etc/systemd/system/
+#   systemctl daemon-reload
+#   systemctl enable --now dnstop-analyzer
+[Unit]
+Description=DNS traffic analyzer with automatic iptables blocking
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStartPre=/bin/mkdir -p /var/lib/dnstop-analyzer
+WorkingDirectory=/var/lib/dnstop-analyzer
+ExecStart=/usr/local/sbin/dnstop-analyzer -c /etc/dnstop-analyzer.conf.pl --run
+# tcpdump запускається в окремій сесії (setsid) і має пережити перезапуск
+# скрипта, тому вбиваємо лише головний процес.
+KillMode=process
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
